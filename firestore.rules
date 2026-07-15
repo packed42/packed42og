@@ -1,0 +1,317 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===================== HELPERS =====================
+
+    // isAdmin / isDelivery: exists() + get() on the same path are cached per
+    // evaluation, so this is at most 1 read each in practice.
+    function isAdmin() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isAdmin', false) == true;
+    }
+
+    function isDelivery() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isDelivery', false) == true;
+    }
+
+    function isOwner(userId) {
+      return request.auth != null && request.auth.uid == userId;
+    }
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function areFriends(userId1, userId2) {
+      return exists(/databases/$(database)/documents/users/$(userId1)/friends/$(userId2))
+        && exists(/databases/$(database)/documents/users/$(userId2)/friends/$(userId1));
+    }
+
+    // Allows unauthenticated username-availability checks (limit <= 1).
+    function isUsernameQuery() {
+      return request.query != null
+        && request.query.limit != null
+        && request.query.limit <= 1
+        && request.query.where != null
+        && request.query.where.fieldPath == 'username';
+    }
+
+    // Allows authenticated friend-code lookup (limit <= 5).
+    function isFriendCodeQuery() {
+      return request.query != null
+        && request.query.limit != null
+        && request.query.limit <= 5
+        && request.query.where != null
+        && request.query.where.fieldPath == 'friendCode';
+    }
+
+    function isValidNewUser(userId) {
+      return request.auth != null
+        && request.auth.uid == userId
+        && request.resource.data.uid == userId
+        && request.resource.data.username is string
+        && request.resource.data.username.size() >= 1
+        && request.resource.data.username.size() <= 50
+        && request.resource.data.email is string
+        && request.resource.data.email.size() >= 3
+        && request.resource.data.realName is string
+        && request.resource.data.realName.size() >= 1
+        && request.resource.data.realName.size() <= 100;
+    }
+
+    // ===================== EVENTS & CHALLENGES =====================
+    match /events/{eventId} {
+      allow read: if true;
+      allow create, update, delete: if isAuthenticated() && isAdmin();
+    }
+
+    match /challenges/{challengeId} {
+      allow read: if true;
+      allow create, update, delete: if isAuthenticated() && isAdmin();
+    }
+
+    // ===================== EVENT SUGGESTIONS =====================
+    match /eventSuggestions/{suggestionId} {
+      allow read:           if isAuthenticated();
+      allow create:         if isAuthenticated();
+      allow update, delete: if isAuthenticated() && isAdmin();
+    }
+
+    // ===================== COMMUNITY / SOCIAL =====================
+    match /community_posts/{postId} {
+      allow read:           if isAuthenticated();
+      allow create:         if isAuthenticated() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    match /friendActivities/{activityId} {
+      allow read:           if isAuthenticated();
+      allow create:         if isAuthenticated() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    // ===================== USERS COLLECTION =====================
+    match /users/{userId} {
+      // Unauthenticated username-availability check.
+      allow list: if isUsernameQuery();
+      // Authenticated friend-code lookup or admin list.
+      allow list: if isAuthenticated() && (isFriendCodeQuery() || isAdmin());
+
+      allow get: if isAuthenticated() && (
+        isOwner(userId) ||
+        isAdmin() ||
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)/friends/$(userId))
+      );
+      allow create:         if isValidNewUser(userId);
+      allow update, delete: if isAuthenticated() && (isOwner(userId) || isAdmin());
+
+      // -------------------- Subcollections --------------------
+
+      match /mealAnalytics/{document} {
+        allow read, write: if isAuthenticated() && (isOwner(userId) || isAdmin());
+      }
+
+      match /friends/{friendId} {
+        allow read: if isAuthenticated() && (
+          isOwner(userId) ||
+          isOwner(friendId) ||
+          areFriends(userId, friendId) ||
+          isAdmin()
+        );
+        allow write: if isAuthenticated() && (isOwner(userId) || isAdmin());
+      }
+
+      match /joinedEvents/{eventId} {
+        allow read:  if isAuthenticated() && (isOwner(userId) || isAdmin());
+        allow write: if isAuthenticated() && isOwner(userId);
+      }
+
+      match /joinedChallenges/{challengeId} {
+        allow read:  if isAuthenticated() && (isOwner(userId) || isAdmin());
+        allow write: if isAuthenticated() && isOwner(userId);
+      }
+
+      match /activities/{activityId} {
+        allow read, write: if isAuthenticated() && (isOwner(userId) || isAdmin());
+      }
+
+      match /orders/{orderId} {
+        allow read:           if isAuthenticated() && (isOwner(userId) || isAdmin() || isDelivery());
+        allow create:         if isAuthenticated() && isOwner(userId);
+        allow update:         if isAuthenticated() && (isOwner(userId) || isAdmin() || isDelivery());
+        allow delete:         if isAuthenticated() && (isOwner(userId) || isAdmin());
+      }
+
+      match /patternPresets/{presetId} {
+        allow read, write: if isAuthenticated() && (isOwner(userId) || isAdmin());
+      }
+
+      match /orderPatterns/{patternId} {
+        allow read, write: if isAuthenticated() && (isOwner(userId) || isAdmin());
+      }
+
+      match /weekly_orders/{orderId} {
+        allow read, write: if isAuthenticated() && (isOwner(userId) || isAdmin());
+      }
+
+      match /quick_orders/{orderId} {
+        allow read, write: if isAuthenticated() && (isOwner(userId) || isAdmin());
+      }
+
+      // FIX: use isOwner(userId) — request.resource.data is null on reads.
+      match /scheduledOrders/{orderId} {
+        allow read:           if isAuthenticated() && (isOwner(userId) || isAdmin());
+        allow create:         if isAuthenticated() && isOwner(userId);
+        allow update, delete: if isAuthenticated() && (isOwner(userId) || isAdmin());
+      }
+
+      match /temporaryScheduledOrders/{document} {
+        allow read:           if isAuthenticated() && (isOwner(userId) || isAdmin());
+        allow create:         if isAuthenticated() && isOwner(userId);
+        allow update, delete: if isAuthenticated() && (isOwner(userId) || isAdmin());
+      }
+
+      match /nutritionLog/{date} {
+        allow read, write: if isAuthenticated() && (isOwner(userId) || isAdmin());
+      }
+
+      match /mealTracking/{date} {
+        allow read, write: if isAuthenticated() && (isOwner(userId) || isAdmin());
+      }
+
+      match /mealBehaviors/{behaviorId} {
+        allow read, write: if isAuthenticated() && (isOwner(userId) || isAdmin());
+      }
+
+      match /loggedMeals/{mealId} {
+        allow read, write: if isAuthenticated() && (isOwner(userId) || isAdmin());
+      }
+
+      match /moodChecks/{document} {
+        allow read, write: if isAuthenticated() && (isOwner(userId) || isAdmin());
+      }
+
+      match /notifications/{document} {
+        allow read, write: if isAuthenticated() && (isOwner(userId) || isAdmin());
+      }
+
+      match /membership/{document} {
+        allow read, write: if isAuthenticated() && (isOwner(userId) || isAdmin());
+      }
+
+      match /healthGoals/{document} {
+        allow read, write: if isAuthenticated() && (isOwner(userId) || isAdmin());
+      }
+    }
+
+    // ===================== ROOT COLLECTIONS =====================
+
+    match /activities/{activityId} {
+      allow read:           if isAuthenticated();
+      allow create:         if isAuthenticated() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    match /posts/{postId} {
+      allow read:           if isAuthenticated();
+      allow create:         if isAuthenticated() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    match /memberships/{userId} {
+      allow read, write: if isAuthenticated() && (isOwner(userId) || isAdmin());
+    }
+
+    match /orders/{orderId} {
+      allow read:           if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin() || isDelivery());
+      allow create:         if isAuthenticated() && request.resource.data.userId == request.auth.uid;
+      allow update:         if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin() || isDelivery());
+      allow delete:         if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    // FIX: split create (uses request.resource) from read/update/delete (uses resource).
+    match /scheduledOrders/{orderId} {
+      allow read:           if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create:         if isAuthenticated() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    match /temporaryScheduledOrders/{document} {
+      allow read:           if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create:         if isAuthenticated() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    match /home_images/{imageId} {
+      allow read:  if true;
+      allow write: if isAuthenticated() && isAdmin();
+    }
+
+    match /friend_invites/{inviteId} {
+      allow read: if isAuthenticated() && (
+        resource.data.toUserId == request.auth.uid ||
+        resource.data.fromUserId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isAuthenticated() && request.resource.data.fromUserId == request.auth.uid;
+      allow update, delete: if isAuthenticated() && (
+        resource.data.toUserId == request.auth.uid ||
+        resource.data.fromUserId == request.auth.uid ||
+        isAdmin()
+      );
+    }
+
+    // FIX: on create, resource doesn't exist yet — use request.resource for create.
+    match /invites/{inviteId} {
+      allow read, update, delete: if isAuthenticated() && (request.auth.uid == resource.data.createdBy || isAdmin());
+      allow create:               if isAuthenticated() && request.auth.uid == request.resource.data.createdBy;
+    }
+
+    match /userGoals/{userId} {
+      allow read, write: if isAuthenticated() && (isOwner(userId) || isAdmin());
+    }
+
+    // ===================== USER SETTINGS =====================
+    // Notification preferences and other per-user settings
+    match /user_settings/{userId} {
+      allow read, write: if isAuthenticated() && (isOwner(userId) || isAdmin());
+    }
+
+    match /public/{document} {
+      allow read:  if true;
+      allow write: if isAuthenticated() && isAdmin();
+    }
+
+    match /menu_items/{itemId} {
+      allow read:  if true;
+      allow write: if isAuthenticated() && isAdmin();
+    }
+
+    // FIX: create must use request.resource, not resource.
+    match /notifications/{notificationId} {
+      allow read:           if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create:         if isAuthenticated() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    match /admin/{document}     { allow read, write: if isAdmin(); }
+    match /reports/{document}   { allow read, write: if isAdmin(); }
+    match /analytics/{document} { allow read, write: if isAdmin(); }
+    match /batch/{document}     { allow read, write: if isAdmin(); }
+    match /system/{document}    { allow read, write: if isAdmin(); }
+
+    match /config/{document} {
+      allow read:  if true;
+      allow write: if isAuthenticated() && isAdmin();
+    }
+
+    // ===================== FALLBACK =====================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
